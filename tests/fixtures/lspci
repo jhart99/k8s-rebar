@@ -1,0 +1,42 @@
+#!/bin/sh
+# Test stub for lspci(8). Prints fixture data driven by the environment:
+#   FIXTURE_GPU_BDF    PCI BDF of the target GPU (default 0000:03:00.0)
+#   FIXTURE_DEVICE_ID  vvvv:dddd reported by `lspci -n` (default 8086:e20b)
+#   FIXTURE_LSPCI_FAIL If set, every invocation exits nonzero (tool failure,
+#                      as opposed to a genuine no-match with exit 0)
+# Usage mirrors exactly the invocations made by entrypoint.sh.
+set -eu
+if [ -n "${FIXTURE_LSPCI_FAIL:-}" ]; then
+  printf '%s\n' "lspci: simulated failure" >&2
+  exit 1
+fi
+BDF="${FIXTURE_GPU_BDF:-0000:03:00.0}"
+DEVID="${FIXTURE_DEVICE_ID:-8086:e20b}"
+
+case "$*" in
+  "-D -d 8086::0300")
+    # First line is an integrated GPU on bus 0000:00 that the real script
+    # must filter out; second line is the discrete GPU under test.
+    printf '%s\n' "0000:00:02.0 VGA compatible controller: Intel Corporation Device 1234"
+    printf '%s\n' "$BDF VGA compatible controller: Intel Corporation Device ${DEVID#*:}"
+    ;;
+  "-D -d 8086::0380")
+    # No display-class 0380 devices in fixtures (0300 discovery always hits).
+    :
+    ;;
+  -D\ -n\ -s\ *)
+    # Numeric mode: $1 = BDF, $2 = class, $3 = vvvv:dddd (field-based parse).
+    printf '%s\n' "$BDF 0300: $DEVID (rev 01)"
+    ;;
+  -vv\ -s\ *)
+    # Verbose view. BAR sizes are deliberately small (256M/512M) so they can
+    # never collide with any resolved target (2G/4G/8G/16G/32G): the
+    # idempotent early-exit must not trigger.
+    printf '%s\n' "Region 0: Memory at 00000000ef000000 (64-bit, non-prefetchable) [size=256M]"
+    printf '%s\n' "Region 2: Memory at 00000000f0000000 (64-bit, prefetchable) [size=512M]"
+    ;;
+  *)
+    :
+    ;;
+esac
+exit 0

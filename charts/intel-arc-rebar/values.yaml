@@ -3,8 +3,11 @@ image:
   pullPolicy: IfNotPresent
   tag: "" # Defaults to Chart appVersion
 
-# Target BAR size: "2GB", "4GB", "8GB" (Arc A380), "16GB" (Arc A770 / B580), or "32GB"
-gpuMemorySize: "16GB"
+# Target BAR size. "auto" (default) identifies the card — PCIe device ID table
+# plus xe sysfs VRAM — and derives the BAR window from its memory. An explicit
+# value forces a fixed size instead: allowed values are "2GB", "4GB", "8GB",
+# "16GB", or "32GB".
+gpuMemorySize: "auto"
 
 # Optional: Explicitly target a PCI BDF (e.g. "0000:03:00.0") if multiple discrete GPUs exist
 targetPciBdf: ""
