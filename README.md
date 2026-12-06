@@ -56,12 +56,14 @@ repackaged as a container so it can run at boot across a cluster instead of as
 hand-maintained initramfs scripts on one box. Credit for the register-level
 approach belongs entirely to that gist.
 
-This project generalizes it in two ways:
+This project generalizes it in three ways:
 
 - **Card detection** — the gist matches a hardcoded B580 device ID
   (`8086:e20b`); this scans vendor `8086` across display classes `0300`/`0380`
   and skips integrated graphics on bus `0000:00:`.
 - **Target size** — the exponent is configurable instead of fixed at `14`.
+- **Automatic sizing** — by default the target size is derived from the
+  identified card's VRAM instead of being configured at all.
 
 ## How the script works
 
@@ -69,9 +71,10 @@ This project generalizes it in two ways:
 `pciutils`.
 
 **Size mapping.** The register holds an exponent where the window is
-`2^(exp+20)` bytes, so the script converts a human size to an exponent:
+`2^(exp+20)` bytes. An explicit `GPU_MEMORY_SIZE` is a manual override: it
+forces that exponent directly, with no identification step:
 
-| `GPU_MEMORY_SIZE` | Exponent | Window |
+| `GPU_MEMORY_SIZE` (explicit) | Exponent | Window |
 |-------------------|----------|--------|
 | `2GB`  | 11 | 2 GiB  |
 | `4GB`  | 12 | 4 GiB  |
@@ -79,9 +82,72 @@ This project generalizes it in two ways:
 | `16GB` | 14 | 16 GiB |
 | `32GB` | 15 | 32 GiB |
 
-Note that BAR sizes are powers of two, so a 12 GiB B580 is given a **16 GiB**
-window — the smallest power of two that covers it. Setting `16GB` on a B580 is
-correct, not a typo.
+Anything outside that set is rejected with an error. BAR sizes are powers of
+two, so an explicit `16GB` on a 12 GiB B580 gives a **16 GiB** window — the
+smallest power of two that covers it. Setting `16GB` on a B580 is correct, not
+a typo.
+
+### Automatic identification
+
+The default is `gpuMemorySize: "auto"` (an empty value also enables it;
+matching is case-insensitive). No size is specified, so the script identifies
+the card and derives the exponent itself. Resolution order — first hit wins,
+and every decision logs its `source`:
+
+1. **Explicit override** — `2GB`..`32GB` as above, `source=override`.
+2. **xe sysfs VRAM** — the device's `mem_info_vram_total`, `source=sysfs-vram`.
+3. **Known-ID table** — the VRAM listed for the PCIe device ID, `source=known-id`.
+4. **16 GiB fallback** — with a warning, `source=fallback`.
+
+The fallback is deliberately conservative: with no information at all the script
+programs a 16 GiB window, which can undersize any card with more than 16 GiB of
+VRAM. On constrained-MMIO boards a forced 32G window risks failing placement
+entirely — a dead GPU is worse than a small-BAR GPU. For unlisted hardware with
+more than 16 GiB of VRAM, set `gpuMemorySize` (Helm) / `GPU_MEMORY_SIZE` (env)
+explicitly, e.g. `32GB`.
+
+**Why sysfs VRAM wins.** A device ID can span VRAM SKUs: the A770
+(`8086:56a0`) is reported in both 8 GB and 16 GB cards (the subsystem ID
+differs, which `lspci -n` does not show), so the table stores the largest —
+16384 MiB. The A750 (`8086:56a1`) ships only as 8 GB (8192 MiB; there is no
+16 GB variant). The actual `mem_info_vram_total` disambiguates, so it is
+preferred whenever it is readable — the table only has to be a safe worst
+case.
+
+**Next power of two.** The window must be `2^(exp+20)`, so the script picks the
+smallest exponent in `[11, 15]` whose window covers the VRAM: a 12 GiB B580
+(12288 MiB) gets a **16 GiB** window, a 6 GiB A380 gets 8 GiB. VRAM beyond
+32 GiB has no supported window and is a hard error.
+
+**Known-Arc ID table** — transcribed from the `case` table in `entrypoint.sh`
+(device IDs are lowercase `vvvv:dddd`):
+
+| Model | Device ID | VRAM (MiB) |
+|-------|-----------|------------|
+| Intel Arc A770 | `8086:56a0` | 16384 |
+| Intel Arc A750 | `8086:56a1` | 8192 |
+| Intel Arc A580 | `8086:56a2` | 8192 |
+| Intel Arc A380 | `8086:56a5` | 6144 |
+| Intel Arc A310 | `8086:56a6` | 4096 |
+| Intel Arc B580 | `8086:e20b` | 12288 |
+| Intel Arc B570 | `8086:e20c` | 10240 |
+| Intel Arc Pro A30M | `8086:56b0` | 4096 |
+| Intel Arc Pro A40/A50 | `8086:56b1` | 6144 |
+| Intel Arc Pro A60M | `8086:56b2` | 8192 |
+| Intel Arc Pro A60 | `8086:56b3` | 12288 |
+| Intel Arc Pro B50 | `8086:e212` | 16384 |
+| Intel Arc Pro B60 | `8086:e211` | 24576 |
+| Intel Arc Pro B65 | `8086:e222` | 32768 |
+| Intel Arc Pro B70 | `8086:e223` | 32768 |
+
+When one device ID spans multiple VRAM SKUs the table stores the **largest**
+known VRAM — never undersize a BAR window (oversizing wastes aperture but is
+safe); readable sysfs VRAM disambiguates. Sources: Intel dgpu-docs
+supported-hardware table, pci.ids, Intel ARK Arc Pro memory sizes, and Intel
+dgpu-docs Arc Pro B-series tables. Mobile Alchemist, embedded `*E`, Flex, and
+engineering-sample IDs are intentionally absent rather than guessed: sysfs VRAM
+decides for them, and otherwise the warned 16 GiB fallback keeps deployment
+automatic on unknown hardware.
 
 **The steps:**
 
@@ -95,13 +161,16 @@ correct, not a typo.
    complex — the bridge whose window needs re-laying.
 4. **Dry-run gate.** With `DRY_RUN=true` it logs what it *would* do and exits,
    touching nothing. Useful for validating detection before letting it loose.
-5. **Unbind** the bound driver (`xe` or `i915`, whichever is attached).
-6. **Program the register.** Clear the command register first, read
-   `ECAP_REBAR+0x08.l`, then splice the exponent into bits 12:8 while preserving
-   everything else:
+5. **Read and validate the register first.** Before the driver is unbound or
+   anything is written, `ECAP_REBAR+0x08.l` is read and must parse as exactly
+   8 hex digits — otherwise the script aborts while the GPU is still bound and
+   memory access is untouched.
+6. **Unbind and program.** Unbind the bound driver (`xe` or `i915`, whichever
+   is attached), clear the command register, then splice the exponent into the
+   pre-flight-validated read value while preserving everything else:
 
    ```sh
-   old=$(setpci -s "$GPU" ECAP_REBAR+0x08.l)
+   old=$(setpci -s "$GPU" ECAP_REBAR+0x08.l)   # validated as 8 hex digits first (step 5)
    new=$(printf '%08x' $(( (0x$old & 0xFFFFE0FF) | (TARGET_EXP << 8) )))
    setpci -s "$GPU" ECAP_REBAR+0x08.l="$new"
    ```
@@ -185,7 +254,7 @@ kubectl -n kube-system logs -f pod/intel-arc-rebar
 | `image.repository` | `ghcr.io/jhart99/intel-arc-rebar` | Image location |
 | `image.tag` | `""` (→ `appVersion`) | Image tag |
 | `image.pullPolicy` | `IfNotPresent` | Pull policy |
-| `gpuMemorySize` | `16GB` | Target BAR size: `2GB`/`4GB`/`8GB`/`16GB`/`32GB` |
+| `gpuMemorySize` | `"auto"` | `auto` identifies the card (PCI ID table + sysfs VRAM) and derives the BAR window; explicit `2GB`/`4GB`/`8GB`/`16GB`/`32GB` forces a fixed size |
 | `targetPciBdf` | `""` | Pin a specific device, e.g. `0000:03:00.0` |
 | `dryRun` | `false` | Detect and log, but change nothing |
 | `sleepAfter` | `true` | Sleep forever when done (keep DaemonSet pod alive) |
@@ -205,10 +274,12 @@ nodeSelector:
 
 ## Verifying it worked
 
-The pod log reports the detected GPU, its root port, and the BAR layout after the
-rescan:
+The pod log reports the chosen target size and its source, the detected GPU,
+its root port, and the BAR layout after the rescan:
 
 ```console
+[arc-rebar] Identified GPU 8086:e20b as Intel Arc B580 (12288 MiB VRAM)
+[arc-rebar] Target BAR size: 16G (Exponent: 14, source=sysfs-vram)
 [arc-rebar] Found GPU: 0000:08:00.0 behind Root Port: 0000:00:03.0
 [arc-rebar] New BAR layout for 0000:08:00.0:
 Region 0: Memory at ea000000 (64-bit, non-prefetchable) [size=16M]
@@ -239,6 +310,11 @@ xe 0000:08:00.0: [drm] CPU accessible size 0x00000002fb800000
 - **Register-level, at your own risk.** This writes PCI configuration space. The
   sizes accepted are bounded to the supported set precisely so a bad value can't
   be requested, but it is still firmware-adjacent territory.
+- **Unknown hardware falls back to 16 GB.** If the device ID is not in the
+  known-Arc table and sysfs VRAM is unreadable, the script logs a warning and
+  uses the 16 GiB window (`source=fallback`) rather than failing. That fallback
+  can undersize a card with more than 16 GiB of VRAM, so set `gpuMemorySize` /
+  `GPU_MEMORY_SIZE` explicitly for unlisted hardware above 16 GiB.
 - **Not all boards and slots cooperate.** Whether the rescan can place a 16 GiB
   window depends on the board's topology and which slot the card occupies.
 - **Untested combinations are untested.** Known-good is the H11SSL-i with an Arc
