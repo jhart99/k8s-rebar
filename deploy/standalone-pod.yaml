@@ -19,7 +19,7 @@ spec:
         privileged: true
       env:
         - name: GPU_MEMORY_SIZE
-          value: "16GB"
+          value: "auto"
         - name: DRY_RUN
           value: "false"
       volumeMounts:

@@ -1,0 +1,24 @@
+#!/bin/sh
+# Test stub for setpci(8). Dry-run tests never reach it; provided so a
+# non-dry run fails safely instead of touching real hardware: register
+# writes are no-ops, reads return a zeroed dword.
+#   FIXTURE_ECAP_READ  Value printed for register reads (default 00000000);
+#                      set to garbage (e.g. "zz") to exercise the pre-flight
+#                      ECAP_REBAR validation path.
+#   SETPCI_LOG         if set, every invocation is appended so tests can
+#                      assert no write ever ran.
+set -eu
+if [ -n "${SETPCI_LOG:-}" ]; then
+  printf '%s\n' "$*" >> "$SETPCI_LOG"
+fi
+for arg in "$@"; do
+  case "$arg" in
+    *=*) exit 0 ;; # register write: accept silently
+  esac
+done
+if [ -n "${FIXTURE_ECAP_READ:-}" ]; then
+  printf '%s\n' "$FIXTURE_ECAP_READ"
+else
+  printf '00000000\n'
+fi
+exit 0
